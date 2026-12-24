@@ -3,9 +3,12 @@
 import logging
 import os
 import random
-from typing import Literal, NamedTuple
+from typing import Callable, Literal, NamedTuple, TypeVar
 
 import ffmpeg
+
+# A chosen background: a video name (str) or a typed CdgBackground, per caller.
+T = TypeVar("T")
 
 # The set every target browser plays. .mov is h264 in a QuickTime container
 # often enough to be tempting and fails often enough outside Safari to become a
@@ -24,22 +27,6 @@ class CdgBackground(NamedTuple):
     kind: Literal["video", "image"]
 
 
-def video_choices(path: str | None, limit: int = 50) -> list[str]:
-    """The videos at `path` the splash screen picks one of each time it idles.
-
-    Resolved as the page renders, never per request: the route answers range
-    requests, so choosing per request would serve one video's bytes against
-    another video's length. Shuffled before the limit is applied so a folder
-    larger than it does not always offer the same videos.
-    """
-    if path is None or not os.path.exists(path):
-        return []
-    names = [os.path.basename(path)] if os.path.isfile(path) else os.listdir(path)
-    videos = [name for name in names if name.lower().endswith(VIDEO_EXTENSIONS)]
-    random.shuffle(videos)
-    return videos[:limit]
-
-
 def _media_kind(name: str) -> Literal["video", "image"] | None:
     """How a file would render behind CDG lyrics, or None if it cannot."""
     lower = name.lower()
@@ -50,18 +37,38 @@ def _media_kind(name: str) -> Literal["video", "image"] | None:
     return None
 
 
-def media_choices(path: str | None, limit: int = 50) -> list[CdgBackground]:
-    """The images and videos at `path` eligible as a CDG background.
+def _choose(path: str | None, limit: int, classify: Callable[[str], T | None]) -> list[T]:
+    """List `path`, keep what `classify` accepts, shuffle, then cap at `limit`.
 
-    Shuffled before the limit like `video_choices`, so a folder larger than the
-    limit still gives every item its turn across page renders.
+    The listing skeleton shared by `video_choices` and `media_choices`: both
+    resolve a file-or-directory path to names, drop what does not belong, and
+    shuffle before the cut so a folder larger than the limit still gives every
+    item its turn across page renders. Resolved as the page renders, never per
+    request: the route answers range requests, so choosing per request would
+    serve one file's bytes against another's length.
     """
     if path is None or not os.path.exists(path):
         return []
     names = [os.path.basename(path)] if os.path.isfile(path) else os.listdir(path)
-    media = [CdgBackground(name, kind) for name in names if (kind := _media_kind(name))]
-    random.shuffle(media)
-    return media[:limit]
+    chosen = [item for name in names if (item := classify(name)) is not None]
+    random.shuffle(chosen)
+    return chosen[:limit]
+
+
+def video_choices(path: str | None, limit: int = 50) -> list[str]:
+    """The videos at `path` the splash screen picks one of each time it idles."""
+    return _choose(path, limit, lambda name: name if _media_kind(name) == "video" else None)
+
+
+def _as_cdg_background(name: str) -> CdgBackground | None:
+    """A file as the CDG background it would be, or None if it cannot be one."""
+    kind = _media_kind(name)
+    return CdgBackground(name, kind) if kind else None
+
+
+def media_choices(path: str | None, limit: int = 50) -> list[CdgBackground]:
+    """The images and videos at `path` eligible as a CDG background."""
+    return _choose(path, limit, _as_cdg_background)
 
 
 def _curated_cdg_root() -> str:
