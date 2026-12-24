@@ -7,7 +7,7 @@ import threading
 from pikaraoke.lib.get_platform import get_data_directory
 
 # Bump when the schema changes and add a branch to _migrate().
-_SCHEMA_VERSION = 5
+_SCHEMA_VERSION = 6
 
 _SCHEMA = """
 PRAGMA journal_mode = WAL;
@@ -194,6 +194,47 @@ CREATE TABLE IF NOT EXISTS singer_preferences (
 """
 
 
+class MetadataStatus:
+    """Lifecycle of a song's online metadata lookup (songs.metadata_status).
+
+    Splits on two questions: has a human acted on the row, and did they change
+    anything. ACCEPTED and MANUAL are both terminal -- the worker never picks
+    them up and a storefront change never re-queues them -- and differ only in
+    whose words are on the row.
+
+    |              | machine's answer stands | human changed it |
+    | not acted on | SUGGESTED / NO_MATCH    | --               |
+    | acted on     | ACCEPTED                | MANUAL           |
+
+    Acted on, not seen: no UI event means "a human reviewed this". Rendering the
+    renamer draws the whole library, so only an explicit per-row action may write
+    a human state -- a row nobody touched keeps its machine state and stays in
+    the queue.
+
+    SUGGESTED means the lookup returned something and it was stored, and says
+    nothing about whether it is any good -- a score of 12 is SUGGESTED too.
+    Quality lives in suggested_score alone, which is why every report of these
+    states has to read both.
+
+    NO_MATCH is a distinct value rather than an attempt count because the
+    storefront reset has to tell it apart from the two terminal states.
+    """
+
+    PENDING = "pending"
+    SUGGESTED = "suggested"
+    NO_MATCH = "no_match"
+    ACCEPTED = "accepted"
+    MANUAL = "manual"
+
+
+# At or above this, both fields matched exactly and no storefront can improve it.
+CONFIRMED_SCORE = 95
+# And at this, the name on disk is already the proposal, so there is nothing to
+# apply. Confidence and size of change are independent: a confirmed match can
+# still be a total rewrite, which is why the two are counted apart.
+ALREADY_CORRECT_SCORE = 100
+
+
 class KaraokeDatabase:
     """Persistent song library backed by SQLite.
 
@@ -293,12 +334,28 @@ class KaraokeDatabase:
                     "UPDATE songs SET duration = NULL WHERE typeof(duration) = 'integer' "
                     "AND (file_path LIKE '%.zip' OR file_path LIKE '%.mp3')"
                 )
+            if from_version < 6:
+                # The lookup worker's staging columns reached _SCHEMA at v2 but
+                # never the v2 migration, so a database upgraded before now has
+                # them only if it happened to be created fresh. Add them where
+                # they are missing; the idx_metadata_status index that _SCHEMA
+                # recreates on every open resolves once the column is there.
+                for column, coltype in (
+                    ("metadata_status", "TEXT DEFAULT 'pending'"),
+                    ("enrichment_attempts", "INTEGER DEFAULT 0"),
+                    ("last_enrichment_attempt", "TEXT"),
+                ):
+                    if not self._column_exists("songs", column):
+                        self._conn.execute(f"ALTER TABLE songs ADD COLUMN {column} {coltype}")
 
     def _table_exists(self, name: str) -> bool:
         row = self._conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
         ).fetchone()
         return row is not None
+
+    def _column_exists(self, table: str, column: str) -> bool:
+        return column in {row[1] for row in self._conn.execute(f"PRAGMA table_info({table})")}
 
     # ------------------------------------------------------------------
     # Read operations
@@ -449,6 +506,182 @@ class KaraokeDatabase:
                 "UPDATE songs SET duration = ? WHERE file_path = ? AND duration IS NULL",
                 (seconds, file_path),
             )
+
+    # ------------------------------------------------------------------
+    # Online metadata lookup (the background worker's staging area)
+    # ------------------------------------------------------------------
+
+    def get_paths_awaiting_lookup(
+        self, max_attempts: int, added_since: str | None = None
+    ) -> list[str]:
+        """Return file paths the lookup worker should still try, unordered.
+
+        Priority is the caller's: the database does not know how a name tidies.
+
+        added_since limits the result to songs the library gained after that UTC
+        timestamp, which is how a song added mid-sweep is told apart from the
+        backlog the sweep started with.
+        """
+        sql = """
+            SELECT file_path FROM songs
+            WHERE metadata_status = ? AND enrichment_attempts < ?
+        """
+        params: tuple = (MetadataStatus.PENDING, max_attempts)
+        if added_since is not None:
+            sql += " AND created_at > ?"
+            params += (added_since,)
+        with self._lock:
+            return [row[0] for row in self._conn.execute(sql, params).fetchall()]
+
+    def save_suggestion(
+        self,
+        file_path: str,
+        artist: str,
+        title: str,
+        year: int | None,
+        genre: str | None,
+        score: int,
+        country: str,
+    ) -> None:
+        """Store a lookup result against a song and mark it SUGGESTED.
+
+        Whether the suggestion differs from the name on disk is derived when the
+        renamer draws the row, since the file can be renamed after the lookup.
+        """
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE songs
+                   SET artist = ?, title = ?,
+                       suggested_year = ?, suggested_genre = ?, suggested_score = ?,
+                       metadata_country = ?, metadata_status = ?,
+                       enrichment_attempts = enrichment_attempts + 1,
+                       last_enrichment_attempt = CURRENT_TIMESTAMP,
+                       updated_at = CURRENT_TIMESTAMP
+                 WHERE file_path = ?
+                """,
+                (
+                    artist,
+                    title,
+                    year,
+                    genre,
+                    score,
+                    country,
+                    MetadataStatus.SUGGESTED,
+                    file_path,
+                ),
+            )
+
+    def mark_no_match(self, file_path: str, country: str) -> None:
+        """Record that the storefront had nothing for this song."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE songs
+                   SET metadata_status = ?, metadata_country = ?,
+                       enrichment_attempts = enrichment_attempts + 1,
+                       last_enrichment_attempt = CURRENT_TIMESTAMP,
+                       updated_at = CURRENT_TIMESTAMP
+                 WHERE file_path = ?
+                """,
+                (MetadataStatus.NO_MATCH, country, file_path),
+            )
+
+    def record_failed_attempt(self, file_path: str) -> None:
+        """Count an attempt that neither matched nor ruled the song out.
+
+        Leaves the song pending so a transient failure is retried, but bounded:
+        without this a permanently failing song is picked up on every sweep.
+        """
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE songs
+                   SET enrichment_attempts = enrichment_attempts + 1,
+                       last_enrichment_attempt = CURRENT_TIMESTAMP
+                 WHERE file_path = ?
+                """,
+                (file_path,),
+            )
+
+    def get_metadata_status_counts(self, max_attempts: int) -> dict[str, int]:
+        """Return how many songs sit in each reportable lookup state.
+
+        SUGGESTED splits three ways on the score, because "a suggestion exists"
+        is not what an admin needs to know; only ready_to_rename is work
+        waiting. A song that has used up its attempts reports as lookup_failed
+        rather than pending -- it stays stored pending so that resetting the
+        counter revives it, but counted as queued it would hold the progress
+        line short of the total and the spinner turning forever.
+
+        Both splits are derived here rather than stored, so moving a threshold
+        re-derives every row instead of stranding those stamped under the old one.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT CASE
+                         WHEN metadata_status = ? AND enrichment_attempts >= ?
+                           THEN 'lookup_failed'
+                         WHEN metadata_status != ? THEN COALESCE(metadata_status, ?)
+                         WHEN suggested_score >= {ALREADY_CORRECT_SCORE}
+                           THEN 'already_correct'
+                         WHEN suggested_score >= {CONFIRMED_SCORE} THEN 'ready_to_rename'
+                         ELSE 'needs_review'
+                       END AS state,
+                       COUNT(*)
+                  FROM songs
+                 GROUP BY state
+                """,
+                (
+                    MetadataStatus.PENDING,
+                    max_attempts,
+                    MetadataStatus.SUGGESTED,
+                    MetadataStatus.PENDING,
+                ),
+            ).fetchall()
+        counts = {
+            MetadataStatus.PENDING: 0,
+            "already_correct": 0,
+            "ready_to_rename": 0,
+            "needs_review": 0,
+            MetadataStatus.NO_MATCH: 0,
+            "lookup_failed": 0,
+            MetadataStatus.ACCEPTED: 0,
+            MetadataStatus.MANUAL: 0,
+        }
+        for state, count in rows:
+            counts[state] = count
+        return counts
+
+    def clear_unconfirmed_suggestions(self, country: str) -> int:
+        """Re-queue songs a different storefront might do better on, returning the count.
+
+        Confirmed matches are left alone, so a well-matched library re-sweeps
+        almost nothing. year and genre must never join the SET list: they are
+        human-confirmed and have no source outside this table.
+        """
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                f"""
+                UPDATE songs
+                   SET metadata_status = ?, enrichment_attempts = 0,
+                       artist = NULL, title = NULL,
+                       suggested_year = NULL, suggested_genre = NULL,
+                       suggested_score = NULL,
+                       updated_at = CURRENT_TIMESTAMP
+                 WHERE metadata_status IN (?, ?)
+                   AND (suggested_score IS NULL OR suggested_score < {CONFIRMED_SCORE})
+                   AND (metadata_country IS NULL OR metadata_country != ?)
+                """,
+                (
+                    MetadataStatus.PENDING,
+                    MetadataStatus.SUGGESTED,
+                    MetadataStatus.NO_MATCH,
+                    country,
+                ),
+            )
+            return cursor.rowcount
 
     # ------------------------------------------------------------------
     # Metadata (app-level key-value store)

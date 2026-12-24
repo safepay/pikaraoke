@@ -302,6 +302,7 @@ def test_preference_manager_defaults_exist():
         "backup_path",
         "backup_on_startup",
         "keep_backups",
+        "enable_metadata_lookup",
     }
 
     assert set(PreferenceManager.DEFAULTS.keys()) == expected_keys

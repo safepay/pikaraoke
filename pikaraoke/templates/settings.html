@@ -49,6 +49,9 @@
 				let pref = $(this).attr("data-pref");
 
 				changePreferences(pref, val);
+				// Switching the lookup off means no further progress event, so the
+				// line would otherwise keep claiming work is under way.
+				if (pref === "enable_metadata_lookup") refreshLibraryStats();
 			})
 
 			function changePreferences(pref, val) {
@@ -317,12 +320,91 @@
 		   render for the host: a guest would collect two 403s and no page. #}
 		{% if admin %}
 
-			// Song library stats
-			$.getJSON("{{ url_for('library.library_stats') }}", function(data) {
-				if (!data.error) {
+			function duration(seconds) {
+				var mins = Math.round(seconds / 60);
+				// {# MSG: A duration under a minute, e.g. "less than a minute left". #}
+				if (mins < 1) return {{ _('less than a minute') | tojson }};
+				// {# MSG: A duration in minutes. {n} is a number. #}
+				if (mins < 60) return {{ _('{n} minutes') | tojson }}.replace("{n}", mins);
+				// {# MSG: A duration of an hour or more, e.g. "2h 15m". {h} is hours, {m} is minutes. #}
+				return {{ _('{h}h {m}m') | tojson }}
+					.replace("{h}", Math.floor(mins / 60))
+					.replace("{m}", mins % 60);
+			}
+
+			function lookupIsOn() {
+				return $("#pref-enable-metadata-lookup").is(":checked");
+			}
+
+			// Song library stats. Polled rather than fetched once: a lookup sweep
+			// runs for hours, so a static count would be stale the whole time.
+			function refreshLibraryStats() {
+				$.getJSON("{{ url_for('library.library_stats') }}", function(data) {
+					if (data.error) return;
 					$("#library-song-count").text(data.song_count);
-				}
-			});
+					var s = data.metadata_status;
+					// {# MSG: How many songs have been looked up so far, e.g. "90 of 597 looked up". {done} and {total} are replaced with numbers. #}
+					var progress = {{ _('{done} of {total} looked up') | tojson }}
+						.replace("{done}", data.song_count - s.pending)
+						.replace("{total}", data.song_count);
+					// The rate is what the worker has actually been managing, not a
+					// constant: a Pi over wifi is not a desktop on ethernet. The same
+					// figure reads as a forecast before the worker is switched on and
+					// as progress once it is.
+					var running = s.pending > 0 && lookupIsOn();
+					if (s.pending) {
+						var left = duration(s.pending * data.seconds_per_lookup);
+						progress += "  ·  " + (running
+							// {# MSG: Time left on a running lookup. {t} is a duration such as "23 minutes". #}
+							? {{ _('about {t} left') | tojson }}.replace("{t}", left)
+							// {# MSG: Time the lookup would take, shown while it is switched off. {t} is a duration. #}
+							: {{ _('about {t} once started') | tojson }}.replace("{t}", left));
+					}
+					$("#metadata-looked-up").text(progress);
+					$("#metadata-spinner").toggle(running);
+					// Best outcome first, so the list reads as a funnel down to the
+					// songs nothing could be found for. One row per line: each becomes
+					// a link into the renamer filtered to that state.
+					// A note only where the label alone would be read wrong: the two
+					// actionable states, and the failure that is not a negative answer.
+					var rows = [
+						// {# MSG: Songs whose filename already matches what iTunes would rename them to. #}
+						[s.already_correct, {{ _('already correct') | tojson }}, ""],
+						// {# MSG: Songs iTunes confirmed, where a rename is waiting to be applied. #}
+						[s.ready_to_rename, {{ _('ready to rename') | tojson }},
+							// {# MSG: Note beside "ready to rename", saying why those are safe. #}
+							{{ _('artist and title confirmed') | tojson }}],
+						// {# MSG: Songs where a word differs, so a person has to decide. #}
+						[s.needs_review, {{ _('need review') | tojson }},
+							// {# MSG: Note beside "need review", saying why those were not confirmed. #}
+							{{ _('a word differs') | tojson }}],
+						// {# MSG: Songs iTunes had no result for. #}
+						[s.no_match, {{ _('no match') | tojson }}, ""]
+					];
+					// Songs the search itself never reached, as opposed to songs the
+					// storefront answered "nothing" for. Normally zero, so it is hidden
+					// rather than sitting at the end of the funnel reading 0 forever.
+					// {# MSG: Songs whose lookup kept failing, so the worker gave up on them. #}
+					if (s.lookup_failed) rows.push([s.lookup_failed, {{ _('could not be looked up') | tojson }},
+						// {# MSG: Note beside "could not be looked up", saying it was an error rather than a negative answer. #}
+						{{ _('the search failed') | tojson }}]);
+					// The two human states are hidden while empty: nothing writes them
+					// until the renamer records what a person decided, and a row that
+					// can only read zero teaches the reader to skip the list.
+					// {# MSG: Songs a person reviewed and left as the lookup found them. #}
+					if (s.accepted) rows.push([s.accepted, {{ _('accepted') | tojson }}, ""]);
+					// {# MSG: Songs a person edited by hand, which are never looked up again. #}
+					if (s.manual) rows.push([s.manual, {{ _('named by hand') | tojson }}, ""]);
+					$("#metadata-status-counts").empty().append(rows.map(function(row) {
+						var li = $("<li>")
+							.append($("<span class='lookup-count'>").text(row[0]))
+							.append($("<span>").text(row[1]));
+						if (row[2]) li.append($("<span class='lookup-note'>").text(row[2]));
+						return li;
+					}));
+				});
+			}
+			refreshLibraryStats();
 
 			// Sync Now button
 			$("#sync-library-btn").click(function() {
@@ -560,11 +642,12 @@
 			window.onPageSocket("sync_started", function() {
 				$("#sync-library-btn").addClass("is-loading").prop("disabled", true);
 			});
+			// The lookup worker reports every few songs; the page refetches rather
+			// than the event carrying counts.
+			window.onPageSocket("metadata_lookup_progress", refreshLibraryStats);
 			window.onPageSocket("sync_finished", function() {
 				$("#sync-library-btn").removeClass("is-loading").prop("disabled", false);
-				$.getJSON("{{ url_for('library.library_stats') }}", function(data) {
-					if (!data.error) $("#library-song-count").text(data.song_count);
-				});
+				refreshLibraryStats();
 				showNotification({{ _('Library sync complete') | tojson }}, "is-success");
 			});
 
@@ -974,6 +1057,18 @@
 							{% endfor %}
 						</select>
 					</div>
+				</div>
+				<div class="panel-block is-block px-5 py-3">
+					<div class="is-flex is-align-items-center is-justify-content-space-between">
+						<label for="pref-enable-metadata-lookup">
+							{# MSG: Checkbox label which enables background lookup of song details from iTunes #} {% trans %}Look up song details online{% endtrans %}
+							{# MSG: Help text explaining what the background lookup does and what it costs. #}
+							<span class="is-block is-size-7 has-text-grey-light">{% trans %}Finds the artist, title, year and genre for each song. The first pass over a large library takes hours; only songs it could not confirm are looked up again.{% endtrans %}</span>
+						</label>
+						<input id="pref-enable-metadata-lookup" type="checkbox" class="user-preference-checkbox switch ml-4 mr-0" data-pref="enable_metadata_lookup" {% if enable_metadata_lookup == True %}checked{% endif %}>
+					</div>
+					<p class="mb-0 mt-2"><span class="loader lookup-spinner" id="metadata-spinner" style="display: none"></span><span id="metadata-looked-up"></span></p>
+					<ul class="is-size-7 lookup-status" id="metadata-status-counts"></ul>
 				</div>
 			</div>
 

@@ -65,6 +65,7 @@ class PreferenceManager:
         "backup_path": "",
         "backup_on_startup": True,
         "keep_backups": 10,
+        "enable_metadata_lookup": False,
     }
 
     def __init__(self, config_file_path: str = "config.ini", target: object | None = None) -> None:

@@ -109,7 +109,7 @@ class TestInit:
 
     def test_user_version(self, db):
         ver = db._conn.execute("PRAGMA user_version").fetchone()[0]
-        assert ver == 5
+        assert ver == 6
 
     def test_fresh_schema_has_the_new_v2_columns(self, db):
         assert _NEW_IN_V2 <= _song_columns(db._conn)
@@ -196,7 +196,7 @@ class TestSchemaV2Migration:
         db = KaraokeDatabase(legacy_db_path)
         ver = db._conn.execute("PRAGMA user_version").fetchone()[0]
         db.close()
-        assert ver == 5
+        assert ver == 6
 
     def test_existing_row_survives_with_nulls_in_the_new_columns(self, legacy_db_path):
         db = KaraokeDatabase(legacy_db_path)
@@ -374,7 +374,7 @@ class TestSchemaV4Migration:
         version = db.schema_version
         db.close()
         assert "room" in columns
-        assert version == 5
+        assert version == 6
 
     def test_existing_session_reads_as_the_default_room(self, v3_db_path):
         db = KaraokeDatabase(v3_db_path)
@@ -427,7 +427,7 @@ class TestSchemaV5Migration:
         version = db.schema_version
         got = db.get_duration("/songs/zipped.zip")
         db.close()
-        assert version == 5
+        assert version == 6
         assert got is None
 
     def test_exact_cdg_duration_is_kept(self, v4_db_path):
@@ -445,6 +445,73 @@ class TestSchemaV5Migration:
     def test_reopening_does_not_re_run_the_migration(self, v4_db_path):
         for _ in range(3):
             db = KaraokeDatabase(v4_db_path)
+            db.close()
+
+
+class TestSchemaV6Migration:
+    """metadata_status, enrichment_attempts and last_enrichment_attempt reached
+    _SCHEMA at v2 but never the v2 migration, so a database upgraded through v5
+    before now has them only if it was created fresh. Opening it must add them,
+    or the lookup worker's queries hit a missing column."""
+
+    _STAGING_COLUMNS = {"metadata_status", "enrichment_attempts", "last_enrichment_attempt"}
+
+    @pytest.fixture
+    def pre_staging_db_path(self, tmp_path):
+        # A songs table missing exactly the three staging columns, stamped v5:
+        # the state of a library upgraded before they were migrated.
+        path = str(tmp_path / "pikaraoke.db")
+        conn = sqlite3.connect(path)
+        # youtube_id, artist and title carry the indexes _SCHEMA recreates on
+        # open; the staging columns are the only ones deliberately left out.
+        conn.executescript(
+            "CREATE TABLE songs ("
+            " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " file_path TEXT UNIQUE NOT NULL,"
+            " youtube_id TEXT,"
+            " format TEXT NOT NULL,"
+            " artist TEXT,"
+            " title TEXT);"
+        )
+        conn.execute("INSERT INTO songs (file_path, format) VALUES ('/songs/existing.mp4', 'mp4')")
+        conn.execute("PRAGMA user_version = 5")
+        conn.commit()
+        conn.close()
+        return path
+
+    def test_staging_columns_are_added(self, pre_staging_db_path):
+        db = KaraokeDatabase(pre_staging_db_path)
+        columns = _song_columns(db._conn)
+        db.close()
+        assert self._STAGING_COLUMNS <= columns
+
+    def test_version_is_stamped_current(self, pre_staging_db_path):
+        db = KaraokeDatabase(pre_staging_db_path)
+        ver = db._conn.execute("PRAGMA user_version").fetchone()[0]
+        db.close()
+        assert ver == 6
+
+    def test_existing_row_survives(self, pre_staging_db_path):
+        db = KaraokeDatabase(pre_staging_db_path)
+        paths = db.get_all_song_paths()
+        db.close()
+        assert paths == ["/songs/existing.mp4"]
+
+    def test_a_fresh_v5_database_is_not_altered_twice(self, tmp_path):
+        # A database created fresh at v5 already has the columns from _SCHEMA, so
+        # the v6 block must guard its ALTER or SQLite raises "duplicate column".
+        path = str(tmp_path / "pikaraoke.db")
+        KaraokeDatabase(path).close()
+        conn = sqlite3.connect(path)
+        conn.execute("PRAGMA user_version = 5")
+        conn.commit()
+        conn.close()
+        db = KaraokeDatabase(path)
+        db.close()
+
+    def test_reopening_does_not_re_run_the_migration(self, pre_staging_db_path):
+        for _ in range(3):
+            db = KaraokeDatabase(pre_staging_db_path)
             db.close()
 
 
@@ -750,3 +817,192 @@ class TestGetPathsByYoutubeIds:
     def test_ignores_songs_without_a_youtube_id(self, db):
         db.insert_songs([{"file_path": "/songs/Local.zip", "youtube_id": None, "format": "zip"}])
         assert db.get_paths_by_youtube_ids(["aaaaaaaaaaa"]) == {}
+
+
+class TestMetadataLookupStaging:
+    """The worker's staging area: what it picks up, what it writes, and what a
+    storefront change is allowed to throw away."""
+
+    @pytest.fixture
+    def db(self, tmp_path):
+        d = KaraokeDatabase(str(tmp_path / "test.db"))
+        d.insert_songs(
+            [
+                {"file_path": f"/songs/{n}.mp4", "youtube_id": None, "format": "mp4"}
+                for n in ("a", "b", "c")
+            ]
+        )
+        yield d
+        d.close()
+
+    def _status(self, db, path):
+        return db.query("SELECT metadata_status FROM songs WHERE file_path = ?", (path,))[0][0]
+
+    def test_pending_songs_are_offered(self, db):
+        assert set(db.get_paths_awaiting_lookup(3)) == {
+            "/songs/a.mp4",
+            "/songs/b.mp4",
+            "/songs/c.mp4",
+        }
+
+    def test_a_suggestion_or_a_no_match_is_not_offered_again(self, db):
+        db.save_suggestion("/songs/a.mp4", "Beyonce", "Halo", 2008, "Pop", 98, "US")
+        db.mark_no_match("/songs/b.mp4", "US")
+        assert db.get_paths_awaiting_lookup(3) == ["/songs/c.mp4"]
+
+    def test_manual_songs_are_never_offered(self, db):
+        db.execute(
+            "UPDATE songs SET metadata_status = 'manual' WHERE file_path = ?", ("/songs/a.mp4",)
+        )
+        assert "/songs/a.mp4" not in db.get_paths_awaiting_lookup(3)
+
+    def test_the_attempt_cap_retires_a_song(self, db):
+        for _ in range(3):
+            db.record_failed_attempt("/songs/a.mp4")
+        assert "/songs/a.mp4" not in db.get_paths_awaiting_lookup(3)
+        assert self._status(db, "/songs/a.mp4") == "pending"
+
+    def test_a_retired_song_is_counted_as_failed_not_still_queued(self, db):
+        # Stored pending so a reset revives it, but the worker will never pick
+        # it up again -- counted as pending it would hold the progress line
+        # short of the total and the spinner turning forever.
+        for _ in range(3):
+            db.record_failed_attempt("/songs/a.mp4")
+        counts = db.get_metadata_status_counts(3)
+        assert (counts["lookup_failed"], counts["pending"]) == (1, 2)
+
+    def test_raising_the_cap_puts_a_retired_song_back_in_the_queue(self, db):
+        # The cap is derived at read time, so moving it re-derives every row
+        # rather than stranding those retired under the old one.
+        for _ in range(3):
+            db.record_failed_attempt("/songs/a.mp4")
+        counts = db.get_metadata_status_counts(5)
+        assert (counts["lookup_failed"], counts["pending"]) == (0, 3)
+
+    def test_save_suggestion_writes_every_field(self, db):
+        db.save_suggestion("/songs/a.mp4", "Beyonce", "Halo", 2008, "Pop", 98, "GB")
+        row = db.query(
+            "SELECT artist, title, suggested_year, suggested_genre, suggested_score, "
+            "metadata_country, metadata_status, enrichment_attempts FROM songs "
+            "WHERE file_path = ?",
+            ("/songs/a.mp4",),
+        )[0]
+        assert tuple(row) == ("Beyonce", "Halo", 2008, "Pop", 98, "GB", "suggested", 1)
+
+    def test_status_counts_are_zero_filled(self, db):
+        db.save_suggestion("/songs/a.mp4", "Beyonce", "Halo", 2008, "Pop", 98, "US")
+        assert db.get_metadata_status_counts(3) == {
+            "pending": 2,
+            "already_correct": 0,
+            "ready_to_rename": 1,
+            "needs_review": 0,
+            "no_match": 0,
+            "lookup_failed": 0,
+            "accepted": 0,
+            "manual": 0,
+        }
+
+    def test_the_human_states_are_counted_separately(self, db):
+        # accepted and manual both mean a person has seen the row; they differ
+        # only in whether that person changed anything.
+        db.execute(
+            "UPDATE songs SET metadata_status = 'accepted' WHERE file_path = ?", ("/songs/a.mp4",)
+        )
+        db.execute(
+            "UPDATE songs SET metadata_status = 'manual' WHERE file_path = ?", ("/songs/b.mp4",)
+        )
+        counts = db.get_metadata_status_counts(3)
+        assert (counts["accepted"], counts["manual"], counts["pending"]) == (1, 1, 1)
+
+    def test_a_reviewed_song_is_never_looked_up_again(self, db):
+        for path, status in (("/songs/a.mp4", "accepted"), ("/songs/b.mp4", "manual")):
+            db.execute("UPDATE songs SET metadata_status = ? WHERE file_path = ?", (status, path))
+        assert db.get_paths_awaiting_lookup(3) == ["/songs/c.mp4"]
+        db.clear_unconfirmed_suggestions("JP")
+        assert db.get_paths_awaiting_lookup(3) == ["/songs/c.mp4"]
+
+    def test_a_confirmed_match_splits_on_whether_a_rename_is_waiting(self, db):
+        # 100 means the name on disk is already the proposal; 95 and 98 mean it
+        # is confirmed but a rename still has to be applied.
+        db.save_suggestion("/songs/a.mp4", "ABBA", "Waterloo", 1974, "Pop", 100, "US")
+        db.save_suggestion("/songs/b.mp4", "a-ha", "Take On Me", 1985, "Pop", 98, "US")
+        db.save_suggestion("/songs/c.mp4", "Guess", "Maybe", 1999, "Rock", 60, "US")
+        counts = db.get_metadata_status_counts(3)
+        assert (
+            counts["already_correct"],
+            counts["ready_to_rename"],
+            counts["needs_review"],
+        ) == (1, 1, 1)
+
+
+class TestStorefrontChange:
+    """clear_unconfirmed_suggestions is deliberately narrower than a full reset."""
+
+    @pytest.fixture
+    def db(self, tmp_path):
+        d = KaraokeDatabase(str(tmp_path / "test.db"))
+        d.insert_songs(
+            [
+                {"file_path": f"/songs/{n}.mp4", "youtube_id": None, "format": "mp4"}
+                for n in ("confirmed", "fuzzy", "nothing", "manual", "already_jp")
+            ]
+        )
+        d.save_suggestion("/songs/confirmed.mp4", "ABBA", "Waterloo", 1974, "Pop", 100, "US")
+        d.save_suggestion("/songs/fuzzy.mp4", "Guess", "Maybe", 1999, "Rock", 60, "US")
+        d.mark_no_match("/songs/nothing.mp4", "US")
+        d.save_suggestion("/songs/manual.mp4", "Someone", "Something", 1980, "Pop", 40, "US")
+        d.execute(
+            "UPDATE songs SET metadata_status = 'manual' WHERE file_path = ?",
+            ("/songs/manual.mp4",),
+        )
+        d.save_suggestion("/songs/already_jp.mp4", "Yoasobi", "Idol", 2023, "J-Pop", 70, "JP")
+        yield d
+        d.close()
+
+    def _requeued(self, db):
+        return set(db.get_paths_awaiting_lookup(3))
+
+    def test_confirmed_matches_are_left_alone(self, db):
+        db.clear_unconfirmed_suggestions("JP")
+        assert "/songs/confirmed.mp4" not in self._requeued(db)
+        row = db.query(
+            "SELECT artist, suggested_score FROM songs WHERE file_path = ?",
+            ("/songs/confirmed.mp4",),
+        )[0]
+        assert tuple(row) == ("ABBA", 100)
+
+    def test_unconfirmed_and_no_match_are_requeued(self, db):
+        db.clear_unconfirmed_suggestions("JP")
+        assert {"/songs/fuzzy.mp4", "/songs/nothing.mp4"} <= self._requeued(db)
+
+    def test_a_requeued_song_loses_its_stale_suggestion(self, db):
+        db.clear_unconfirmed_suggestions("JP")
+        row = db.query(
+            "SELECT artist, title, suggested_year, suggested_genre, suggested_score "
+            "FROM songs WHERE file_path = ?",
+            ("/songs/fuzzy.mp4",),
+        )[0]
+        assert tuple(row) == (None, None, None, None, None)
+
+    def test_manual_songs_survive_untouched(self, db):
+        db.clear_unconfirmed_suggestions("JP")
+        row = db.query(
+            "SELECT metadata_status, artist, suggested_score FROM songs WHERE file_path = ?",
+            ("/songs/manual.mp4",),
+        )[0]
+        assert tuple(row) == ("manual", "Someone", 40)
+
+    def test_songs_already_tried_against_that_store_are_skipped(self, db):
+        db.clear_unconfirmed_suggestions("JP")
+        assert "/songs/already_jp.mp4" not in self._requeued(db)
+
+    def test_durable_year_and_genre_are_never_cleared(self, db):
+        db.execute(
+            "UPDATE songs SET year = 1999, genre = 'Rock' WHERE file_path = ?",
+            ("/songs/fuzzy.mp4",),
+        )
+        db.clear_unconfirmed_suggestions("JP")
+        row = db.query("SELECT year, genre FROM songs WHERE file_path = ?", ("/songs/fuzzy.mp4",))[
+            0
+        ]
+        assert tuple(row) == (1999, "Rock")
