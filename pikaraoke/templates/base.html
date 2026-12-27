@@ -380,11 +380,13 @@
         placeholder: window.translations.usernamePlaceholder,
         maxlength: window.pikaraokeConfig.singerNameMaxLength,
         submitLabel: window.translations.identityJoinAction,
+        // At this gate too, so a reader can switch the UI as they name themselves.
+        showLanguage: true,
         value: ""
       }).done(function (res) {
-        // The second arg tells callers the identity was newly set, so they can
-        // re-fetch per-singer content after their own request completes.
-        d.resolve(res.name, window.setIdentity(res.name));
+        // Args: the new name; whether identity was newly set (caller re-fetches);
+        // and a language picked here (null if not), to save and reload into after.
+        d.resolve(res.name, window.setIdentity(res.name), window.chosenSingerLanguage(res));
       }).fail(function () {
         d.reject();
       });
@@ -557,21 +559,26 @@
     // proxy retry cannot queue a song unasked. Shared by the add links and the
     // row-options modal, so the two cannot drift.
     window.enqueueSong = function (encodedPath) {
-      resolveSinger().done(function (name, changed) {
-        postEnqueue(encodedPath, name, changed);
+      resolveSinger().done(function (name, changed, language) {
+        postEnqueue(encodedPath, name, changed, language);
       });
     };
 
     // The queue add, split out so an auth_required refusal (a protected name on a
     // device not logged in, or enforcement with no password set) can open the
     // identity dialog to claim or log in, then replay the same add.
-    function postEnqueue(encodedPath, name, changed) {
+    function postEnqueue(encodedPath, name, changed, language) {
       var body = "song_to_add=" + encodedPath + "&song_added_by=" + encodeURIComponent(name);
       $.post(window.pikaraokeConfig.enqueueUrl, body, function (data) {
         if (data.auth_required) {
           openIdentityForName(name).done(function (resolvedName) {
             postEnqueue(encodedPath, resolvedName, true);
           });
+          return;
+        }
+        // A language picked while joining needs a reload; the song is queued now.
+        if (language) {
+          window.saveSingerLanguage(name, language);
           return;
         }
         // {# MSG: Notification shown after trying to add a song to the queue. The song name comes after this string. #}
@@ -605,7 +612,7 @@
     // add may use. onDone(starred) runs only on success. The one entry point for a
     // favourite change, so it fires `favourite:changed` for the Favourites view.
     window.favouriteSong = function (encodedPath, makeStarred, title, onDone) {
-      resolveSinger(true).done(function (name, changed) {
+      resolveSinger(true).done(function (name, changed, language) {
         var body =
           "song=" + encodedPath +
           "&starred=" + (makeStarred ? "true" : "false") +
@@ -626,6 +633,11 @@
             return;
           }
           if (data.success) {
+            // A language picked while joining needs a reload; the star is saved now.
+            if (language) {
+              window.saveSingerLanguage(name, language);
+              return;
+            }
             var template = data.starred
               ? window.translations.favouriteAdded
               : window.translations.favouriteRemoved;

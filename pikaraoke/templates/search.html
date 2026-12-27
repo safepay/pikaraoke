@@ -302,7 +302,7 @@
 		// afterwards, so no caller may report that the file has arrived. Completion
 		// comes back later on the song_downloaded socket event.
 		function requestDownload(songUrl, songTitle, addToQueue, onSettled) {
-			resolveSinger().done(function (name) {
+			resolveSinger().done(function (name, changed, language) {
 				$.ajax({
 					url: "{{ url_for('search_api.download') }}",
 					type: "POST",
@@ -313,7 +313,11 @@
 						song_added_by: name,
 						queue: addToQueue,
 					}),
-					success: function () { onSettled(true); },
+					success: function () {
+						// A language picked while joining needs a reload; download requested now.
+						if (language) { window.saveSingerLanguage(name, language); return; }
+						onSettled(true);
+					},
 					error: function () { onSettled(false); },
 				});
 			}).fail(function () {

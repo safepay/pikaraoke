@@ -392,6 +392,19 @@
         return d;
     };
 
+    // The language a join/profile dialog switched to, or null if unchanged.
+    window.chosenSingerLanguage = function (res) {
+        if (!res || !('language' in res)) { return null; }
+        return (res.language || '') !== (res.languageWas || '') ? (res.language || '') : null;
+    };
+
+    // Save a singer's chosen language against their settled name and reload: Babel
+    // renders the UI server-side, so only a reload switches everything together.
+    window.saveSingerLanguage = function (name, language) {
+        $.post(window.pikaraokeConfig.languageUrl, { name: name, language: language || '' })
+            .always(function () { window.location.reload(); });
+    };
+
     /**
      * Initialize SPA navigation
      */
@@ -488,13 +501,7 @@
                 showLanguage: true,
                 value: currentName
             }).done(function (res) {
-                // A saved-language change needs a full reload: Babel renders server-side.
-                const langChanged = ('language' in res) && (res.language || '') !== (res.languageWas || '');
-                // Saved against the settled name, so a rename lands it on the surviving row.
-                function applyLanguage(name) {
-                    $.post(window.pikaraokeConfig.languageUrl, { name: name, language: res.language || '' })
-                        .always(function () { window.location.reload(); });
-                }
+                const lang = window.chosenSingerLanguage(res);
                 if (res.action === 'login' || res.action === 'claim' || res.action === 'change') {
                     // The device is now logged in to the name; a cookie write, no move.
                     const changed = window.setIdentity(res.name);
@@ -502,18 +509,20 @@
                         : res.action === 'change' ? t.passwordChanged
                         : t.loggedIn.replace('{name}', res.name);
                     window.showNotification(msg, 'is-success');
-                    if (langChanged) { applyLanguage(res.name); return; }
+                    if (lang !== null) { window.saveSingerLanguage(res.name, lang); return; }
                     if (changed && window.spaNavigation) { window.spaNavigation.rerender(); }
                 } else if (joining) {
                     // Name cookie first, so the reload's get_locale finds the saved language.
                     const changed = window.setIdentity(res.name);
-                    if (langChanged) { applyLanguage(res.name); return; }
+                    if (lang !== null) { window.saveSingerLanguage(res.name, lang); return; }
                     if (changed && window.spaNavigation) {
                         window.spaNavigation.rerender();
                     }
-                } else if (langChanged) {
+                } else if (lang !== null) {
                     // Rename first, so the language saves onto the name that survives.
-                    changeIdentity(currentName, res.name, applyLanguage);
+                    changeIdentity(currentName, res.name, function (name) {
+                        window.saveSingerLanguage(name, lang);
+                    });
                 } else {
                     changeIdentity(currentName, res.name);
                 }
